@@ -382,6 +382,299 @@ function Remove-EmptyRegistryKey {
     }
 }
 
+function Invoke-SafeReboot {
+    param(
+        [int]$DelaySeconds = 0,
+        [string]$Reason = 'ShieldToggle reboot'
+    )
+    $shutdownExe = Join-Path $env:SystemRoot 'System32\shutdown.exe'
+    if (Test-Path $shutdownExe) {
+        & $shutdownExe /r /t $DelaySeconds /f /c $Reason
+        if ($LASTEXITCODE -eq 0) {
+            return $true
+        }
+        Write-Log 'WARN' "shutdown.exe exited with code $LASTEXITCODE; trying Restart-Computer..."
+    }
+    try {
+        Restart-Computer -Force -ErrorAction Stop
+        return $true
+    } catch {
+        Write-Log 'FAIL' "Automatic reboot failed: $($_.Exception.Message). Please restart manually."
+        return $false
+    }
+}
+
+function Enable-TokenPrivilege {
+    param([string[]]$Privileges)
+
+    if (-not ('ShieldToggle.TokenPrivilege' -as [type])) {
+        $csharp = @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace ShieldToggle {
+    public static class TokenPrivilege {
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out long lpLuid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct TOKEN_PRIVILEGES {
+            public int PrivilegeCount;
+            public long Luid;
+            public int Attributes;
+        }
+
+        private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+        private const uint TOKEN_QUERY = 0x0008;
+        private const int SE_PRIVILEGE_ENABLED = 0x00000002;
+
+        public static bool Enable(string privilege) {
+            IntPtr hToken;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out hToken)) {
+                return false;
+            }
+            try {
+                long luid;
+                if (!LookupPrivilegeValue(null, privilege, out luid)) {
+                    return false;
+                }
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                tp.PrivilegeCount = 1;
+                tp.Luid = luid;
+                tp.Attributes = SE_PRIVILEGE_ENABLED;
+                AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                return Marshal.GetLastWin32Error() == 0;
+            } finally {
+                CloseHandle(hToken);
+            }
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $csharp -Language CSharp -ErrorAction Stop | Out-Null
+    }
+
+    $allOk = $true
+    foreach ($p in $Privileges) {
+        if (-not [ShieldToggle.TokenPrivilege]::Enable($p)) {
+            $allOk = $false
+        }
+    }
+    return $allOk
+}
+
+function Set-ProtectedRegistryDword {
+    param(
+        [Parameter(Mandatory)]
+        [string]$SubKeyPath,
+        [Parameter(Mandatory)]
+        [string]$ValueName,
+        [Parameter(Mandatory)]
+        [int]$ValueData
+    )
+
+    if (-not (Enable-TokenPrivilege -Privileges @('SeTakeOwnershipPrivilege', 'SeRestorePrivilege'))) {
+        throw 'Could not enable SeTakeOwnershipPrivilege / SeRestorePrivilege on the current token.'
+    }
+
+    $adminsSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $origOwner = $null
+    $origDaclSddl = $null
+    $ownerChanged = $false
+    $daclChanged = $false
+
+    try {
+        # 1. Read original owner & DACL
+        $readKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+            $SubKeyPath,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree,
+            [System.Security.AccessControl.RegistryRights]::ReadPermissions
+        )
+        if (-not $readKey) {
+            throw "Registry key HKLM:\$SubKeyPath could not be opened for reading permissions."
+        }
+        try {
+            $secOwner = $readKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+            $origOwner = $secOwner.GetOwner([System.Security.Principal.SecurityIdentifier])
+            $secDacl = $readKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+            $origDaclSddl = $secDacl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+        } finally {
+            $readKey.Close()
+        }
+
+        # 2. Take temporary ownership as Administrators
+        $ownKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+            $SubKeyPath,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+            [System.Security.AccessControl.RegistryRights]::TakeOwnership
+        )
+        try {
+            $newOwnerSec = $ownKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+            $newOwnerSec.SetOwner($adminsSid)
+            $ownKey.SetAccessControl($newOwnerSec)
+            $ownerChanged = $true
+        } finally {
+            $ownKey.Close()
+        }
+
+        # 3. Grant temporary FullControl to Administrators
+        $permKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+            $SubKeyPath,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+            [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor [System.Security.AccessControl.RegistryRights]::ReadPermissions
+        )
+        try {
+            $acl = $permKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+            $rule = New-Object System.Security.AccessControl.RegistryAccessRule(
+                $adminsSid,
+                [System.Security.AccessControl.RegistryRights]::FullControl,
+                [System.Security.AccessControl.InheritanceFlags]::None,
+                [System.Security.AccessControl.PropagationFlags]::None,
+                [System.Security.AccessControl.AccessControlType]::Allow
+            )
+            $acl.AddAccessRule($rule)
+            $permKey.SetAccessControl($acl)
+            $daclChanged = $true
+        } finally {
+            $permKey.Close()
+        }
+
+        # 4. Write the DWORD value
+        $writeKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+            $SubKeyPath,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+            [System.Security.AccessControl.RegistryRights]::SetValue -bor [System.Security.AccessControl.RegistryRights]::QueryValues
+        )
+        try {
+            $writeKey.SetValue($ValueName, [int]$ValueData, [Microsoft.Win32.RegistryValueKind]::DWord)
+        } finally {
+            $writeKey.Close()
+        }
+    } finally {
+        # 5. Always restore original DACL & owner
+        if ($daclChanged -and $origDaclSddl) {
+            try {
+                $restorePermKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                    $SubKeyPath,
+                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                    [System.Security.AccessControl.RegistryRights]::ChangePermissions
+                )
+                if ($restorePermKey) {
+                    try {
+                        $restoreAcl = New-Object System.Security.AccessControl.RegistrySecurity
+                        $restoreAcl.SetSecurityDescriptorSddlForm($origDaclSddl, [System.Security.AccessControl.AccessControlSections]::Access)
+                        $restorePermKey.SetAccessControl($restoreAcl)
+                    } finally {
+                        $restorePermKey.Close()
+                    }
+                }
+            } catch {
+                Write-Log 'WARN' "Could not restore original DACL on HKLM:\$SubKeyPath : $($_.Exception.Message)"
+            }
+        }
+
+        if ($ownerChanged -and $origOwner) {
+            try {
+                $restoreOwnKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                    $SubKeyPath,
+                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                    [System.Security.AccessControl.RegistryRights]::TakeOwnership
+                )
+                if ($restoreOwnKey) {
+                    try {
+                        $restoreOwnerSec = New-Object System.Security.AccessControl.RegistrySecurity
+                        $restoreOwnerSec.SetOwner($origOwner)
+                        $restoreOwnKey.SetAccessControl($restoreOwnerSec)
+                    } finally {
+                        $restoreOwnKey.Close()
+                    }
+                }
+            } catch {
+                Write-Log 'WARN' "Could not restore original owner on HKLM:\$SubKeyPath : $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
+function Set-ServiceStartValue {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ServiceName,
+        [Parameter(Mandatory)]
+        [int]$TargetStart,
+        [ValidateSet('Disable', 'Enable')]
+        [string]$Mode
+    )
+
+    $subKeyPath = "SYSTEM\CurrentControlSet\Services\$ServiceName"
+    $regPath = "HKLM:\$subKeyPath"
+    if (-not (Test-Path $regPath)) {
+        Write-Log 'SKIP' "$ServiceName is not installed."
+        return
+    }
+
+    $currentStart = (Get-ItemProperty -Path $regPath -Name 'Start' -ErrorAction SilentlyContinue).Start
+    if ($currentStart -eq $TargetStart) {
+        Write-Log 'SKIP' "$ServiceName is already set to Start=$TargetStart."
+        return
+    }
+
+    $actionLabel = if ($Mode -eq 'Disable') { "Set Start=$TargetStart (Disabled)" } else { "Restore Start=$TargetStart" }
+    if (-not $PSCmdlet.ShouldProcess($regPath, $actionLabel)) {
+        return
+    }
+
+    $verb = if ($Mode -eq 'Disable') { 'set to' } else { 'restored to' }
+
+    try {
+        Set-ItemProperty -Path $regPath -Name 'Start' -Value $TargetStart -Type DWord -Force -ErrorAction Stop
+        $verify = (Get-ItemProperty -Path $regPath -Name 'Start' -ErrorAction Stop).Start
+        if ($verify -eq $TargetStart) {
+            Write-Log 'OK' "$ServiceName $verb Start=$TargetStart (verified)."
+        } else {
+            Write-Log 'FAIL' "$ServiceName Start value remained $verify after write."
+        }
+        return
+    } catch {
+        $errMsg = $_.Exception.Message
+        $isAccessDenied = ($_.Exception -is [System.Security.SecurityException]) -or
+                          ($_.Exception -is [System.UnauthorizedAccessException]) -or
+                          ($errMsg -match 'not allowed|Access is denied|denied')
+
+        if (-not $isAccessDenied) {
+            $op = if ($Mode -eq 'Disable') { 'disable' } else { 'restore' }
+            Write-Log 'FAIL' "Failed to $op $ServiceName : $errMsg"
+            return
+        }
+
+        # Fallback for TrustedInstaller-protected keys (e.g., SecurityHealthService, wscsvc)
+        try {
+            Set-ProtectedRegistryDword -SubKeyPath $subKeyPath -ValueName 'Start' -ValueData $TargetStart
+            $verify = (Get-ItemProperty -Path $regPath -Name 'Start' -ErrorAction Stop).Start
+            if ($verify -eq $TargetStart) {
+                Write-Log 'OK' "$ServiceName $verb Start=$TargetStart (ACL restored, verified)."
+            } else {
+                Write-Log 'FAIL' "$ServiceName Start value remained $verify after protected write."
+            }
+        } catch {
+            $op = if ($Mode -eq 'Disable') { 'disable' } else { 'restore' }
+            Write-Log 'FAIL' "Failed to $op protected service $ServiceName : $($_.Exception.Message)"
+        }
+    }
+}
+
 function Request-SafeModeReboot {
     param([string]$Reason)
 
@@ -415,7 +708,7 @@ function Request-SafeModeReboot {
     if ($PSCmdlet.ShouldProcess($env:COMPUTERNAME, 'Restart computer into Safe Mode')) {
         Write-Host 'Rebooting into Safe Mode in 5 seconds... (Ctrl+C to cancel)' -ForegroundColor Yellow
         Start-Sleep -Seconds 5
-        Restart-Computer -Force
+        [void](Invoke-SafeReboot -DelaySeconds 0 -Reason 'ShieldToggle: entering Safe Mode')
     }
 }
 
@@ -438,7 +731,7 @@ function Exit-SafeModeReboot {
     $choice = Read-Host 'Restart normally now? (Y/N)'
     if ($choice -match '^[Yy]$') {
         if ($PSCmdlet.ShouldProcess($env:COMPUTERNAME, 'Restart computer normally')) {
-            Restart-Computer -Force
+            [void](Invoke-SafeReboot -DelaySeconds 0 -Reason 'ShieldToggle: exiting Safe Mode')
         }
     } else {
         Write-Log 'INFO' 'Please restart your computer manually to finish.'
@@ -613,25 +906,7 @@ if ($Action -eq 'Disable') {
         Backup-ServiceStarts
 
         foreach ($svc in $TargetServices) {
-            $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
-            if (-not (Test-Path $regPath)) {
-                Write-Log 'SKIP' "$svc is not installed."
-                continue
-            }
-
-            if ($PSCmdlet.ShouldProcess($regPath, 'Set Start=4 (Disabled)')) {
-                try {
-                    Set-ItemProperty -Path $regPath -Name 'Start' -Value 4 -Type DWord -Force -ErrorAction Stop
-                    $verify = (Get-ItemProperty -Path $regPath -Name 'Start' -ErrorAction Stop).Start
-                    if ($verify -eq 4) {
-                        Write-Log 'OK' "$svc set to Start=4 (verified)."
-                    } else {
-                        Write-Log 'FAIL' "$svc Start value remained $verify after write."
-                    }
-                } catch {
-                    Write-Log 'FAIL' "Failed to disable $svc : $($_.Exception.Message)"
-                }
-            }
+            Set-ServiceStartValue -ServiceName $svc -TargetStart 4 -Mode 'Disable'
         }
 
         Remove-SecuritySystray
@@ -742,26 +1017,8 @@ elseif ($Action -eq 'Enable') {
         $restoreMap = Get-RestoreServiceStarts
 
         foreach ($svc in $restoreMap.Keys) {
-            $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
-            if (-not (Test-Path $regPath)) {
-                Write-Log 'SKIP' "$svc is not installed."
-                continue
-            }
-
             $targetStart = [int]$restoreMap[$svc]
-            if ($PSCmdlet.ShouldProcess($regPath, "Restore Start=$targetStart")) {
-                try {
-                    Set-ItemProperty -Path $regPath -Name 'Start' -Value $targetStart -Type DWord -Force -ErrorAction Stop
-                    $verify = (Get-ItemProperty -Path $regPath -Name 'Start' -ErrorAction Stop).Start
-                    if ($verify -eq $targetStart) {
-                        Write-Log 'OK' "$svc restored to Start=$targetStart (verified)."
-                    } else {
-                        Write-Log 'FAIL' "$svc Start value remained $verify after write."
-                    }
-                } catch {
-                    Write-Log 'FAIL' "Failed to restore $svc : $($_.Exception.Message)"
-                }
-            }
+            Set-ServiceStartValue -ServiceName $svc -TargetStart $targetStart -Mode 'Enable'
         }
 
         Restore-SecuritySystray

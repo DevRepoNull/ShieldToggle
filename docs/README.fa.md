@@ -191,6 +191,12 @@ bcdedit /deletevalue {current} safeboot
 </details>
 
 <details>
+<summary><strong>توی Safe Mode کلیدهای <code>SecurityHealthService</code> و <code>wscsvc</code> چطور مدیریت می‌شن؟</strong></summary>
+
+ویندوز این دو کلید رو تحت مالکیت <code>TrustedInstaller</code> قفل کرده. اگر تغییر عادی خطای Access Denied بده، ShieldToggle موقتاً مالکیت رو می‌گیره (با <code>SeTakeOwnershipPrivilege</code> / <code>SeRestorePrivilege</code>)، مقدار <code>Start</code> رو چه در حالت Disable و چه در حالت Enable عوض می‌کنه و داخل بلوک <code>finally</code> دقیقاً همون DACL و مالک اصلی رو برمی‌گردونه.
+</details>
+
+<details>
 <summary><strong>فایل <code>defender-service-backup.json</code> پاک شده، مشکلی پیش میاد؟</strong></summary>
 
 نه، اسکریپت خودش از مقادیر پیش‌فرض استاندارد ویندوز برای هر ۹ سرویس استفاده می‌کنه.

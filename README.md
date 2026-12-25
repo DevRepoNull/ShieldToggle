@@ -143,6 +143,12 @@ Then restart normally.
 </details>
 
 <details>
+<summary><strong>How does ShieldToggle handle <code>SecurityHealthService</code> and <code>wscsvc</code> in Safe Mode?</strong></summary>
+
+Windows locks those two registry keys under <code>TrustedInstaller</code>. When a normal write gets access denied, ShieldToggle temporarily takes ownership (via <code>SeTakeOwnershipPrivilege</code> / <code>SeRestorePrivilege</code>), updates the <code>Start</code> value, and restores the exact original DACL and owner in a <code>finally</code> block—for both Disable and Enable.
+</details>
+
+<details>
 <summary><strong>I lost <code>defender-service-backup.json</code>. What happens on Enable?</strong></summary>
 
 No problem—`Manage-Defender.ps1` falls back to standard Windows default `Start` values for all 9 services.

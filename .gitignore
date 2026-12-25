@@ -11,3 +11,7 @@ Desktop.ini
 # Editor folders
 .vscode/
 .idea/
+
+# Local agent skills & personal command cheat sheet
+.agents/
+Command.txt
