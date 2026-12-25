@@ -1,0 +1,13 @@
+# Runtime logs & backups created by ShieldToggle
+defender-toggle.log
+defender-service-backup.json
+*.log
+
+# Windows / macOS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Editor folders
+.vscode/
+.idea/

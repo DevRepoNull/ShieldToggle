@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 180" width="680" height="180" role="img" aria-label="ShieldToggle logo">
+  <title>ShieldToggle</title>
+
+  <!-- Clean dark slate card so it reads well on both light and dark GitHub themes -->
+  <rect x="4" y="4" width="672" height="172" rx="20" fill="#111827" stroke="#263244" stroke-width="2" />
+
+  <!-- Minimal geometric mark: Shield + Toggle switch -->
+  <g transform="translate(52, 34)">
+    <!-- Shield outline -->
+    <path d="M56 6 L102 22 C102 64 84 94 56 108 C28 94 10 64 10 22 Z"
+          fill="#1B2536" stroke="#3B82F6" stroke-width="4" stroke-linejoin="round" />
+
+    <!-- Toggle track -->
+    <rect x="26" y="41" width="60" height="28" rx="14" fill="#0F172A" stroke="#64748B" stroke-width="2.5" />
+
+    <!-- Toggle knob (active right side) -->
+    <circle cx="71" cy="55" r="9.5" fill="#22C55E" />
+  </g>
+
+  <!-- Wordmark -->
+  <text x="196" y="92"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif"
+        font-size="52"
+        font-weight="700"
+        letter-spacing="-1"
+        fill="#F8FAFC">Shield<tspan fill="#3B82F6">Toggle</tspan></text>
+
+  <!-- Short honest tagline -->
+  <text x="198" y="128"
+        font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif"
+        font-size="18"
+        font-weight="400"
+        fill="#94A3B8">Readable PowerShell tool to toggle Windows Defender and bring it back cleanly.</text>
+</svg>
